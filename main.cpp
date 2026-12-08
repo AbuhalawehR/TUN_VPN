@@ -1,6 +1,7 @@
 //C++ TUN Daemon Program
 
 #include <iostream>
+#include <cstdlib>  //atoi
 #include <cstring>
 #include <linux/if.h>   //Linux NI defs: struct ifreq & IFNAMSIZ constant (16 bytes)
 #include <linux/if_tun.h>   //TUN/TAP driver defs: ioctl flags (IFF_TUN, IFF_NO_PI, TUNSETIFF)
@@ -11,8 +12,8 @@
 #include <sys/socket.h> //socket(), bind(), sendto(), AF_INET, SOCK_DGRAM
 #include <netinet/in.h> //struct sockaddr_in, htons()
 #include <arpa/inet.h>  //inet_pton() (converts ip to binary ip)
-#include <sys/epoll.h>  //epoll
-#include <thread>   //multithreading
+#include <sys/epoll.h>  //epoll (epoll_create1(), epoll_ctl(), epoll_wait(), epoll_event struct, etc)
+
 
 //Allocates or binds to TUN VN device
 int tun_alloc(char *dev){    //*dev = interface name (e.g. tun0)
@@ -23,8 +24,10 @@ int tun_alloc(char *dev){    //*dev = interface name (e.g. tun0)
     //Open TUN character device
     //Creates new userspace handle to VN when opened
     //O_RDWR means it needs both read (packets from OS) and write (inject into OS)
+    //nonblock means to kernel if read or write on this fd have no data rdy or its buffer is currnetly full, 
+    // do NOT put this thread to sleep immediately, return -1 instead
     //Try to open device
-    if ( (fd = open("/dev/net/tun", O_RDWR)) < 0){
+    if ( (fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK)) < 0){
         //If failed to open
         perror("Failed to open /dev/net/tun");
         return fd;  //Returns -1 to caller
@@ -70,8 +73,31 @@ int tun_alloc(char *dev){    //*dev = interface name (e.g. tun0)
 //Standard MTU size + 64B (16B AEAD auth tag, 16B VPN header w/ IV)
 static constexpr int buff_max = 1600;
 
-int main(){
-    char dev_name[IFNAMSIZ] = "tun%d";   //Creates dynamic tun name
+int main(int argc, char* argv[]){
+    std::string tun_arg = "tun%d";
+    std::string remote_ip = "127.0.0.1";    //Default ip
+    int local_port = 5000, remote_port = 5001;  //Default ports if no flags
+
+    for (int i = 1; i < argc; i++){
+        std::string arg = argv[i];
+        if (arg == "--tun" && i + 1 < argc)
+            tun_arg = argv[++i];
+        else if (arg == "--local-port" && i + 1 < argc)
+            local_port = std::atoi(argv[++i]);
+        else if (arg == "--remote-port" && i + 1 < argc)
+            remote_port = std::atoi(argv[++i]);
+        else if (arg == "--remote-ip" && i + 1 < argc)
+            remote_ip = argv[++i];
+        else{
+            std::cerr << "Usage: " << argv[0]
+                    << " [--tun <name] [--local-port <port>] [--remote-port <port>] [--remote-ip <ip>]\n";
+            return 1; 
+        }
+    }
+
+    char dev_name[IFNAMSIZ];
+    std::memset(dev_name, 0, sizeof(dev_name));
+    std::strncpy(dev_name, tun_arg.c_str(), IFNAMSIZ-1);
 
     std::cout << "Allocating TUN device..." << std::endl;
 
@@ -88,7 +114,9 @@ int main(){
               << " (fd: " << tun_fd << ")" << std:: endl;
 
     //Creates IPv4 (AF_INET) UDP datagram socket
-    int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);    //UDP File Descriptor used to send packets intercepted from kernel
+    //sock_nonblock does same thing as as O_nonblock, setting non_blocking flag on udp socket at
+    // creation time (saving separate fcntl() call)
+    int udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);    //UDP File Descriptor used to send packets intercepted from kernel
 
     if (udp_fd < 0){
         perror("Failed to create UDP socket");
@@ -96,14 +124,16 @@ int main(){
         return 1;
     }
 
-    //Configures local UDP address () 127.0.0.1, 5000, and bind
-    struct sockaddr_in local_addr;
-    std::memset(&local_addr, 0, sizeof(local_addr));
+    //Configures local UDP address () 0.0.0.0, inputted port, and binds
+    struct sockaddr_in local_addr{};
+    //std::memset(&local_addr, 0, sizeof(local_addr)); (took out bc I initialized to 0 using {})
     local_addr.sin_family = AF_INET;    //IPv4
-    local_addr.sin_port = htons(5000);  //host->network short to port 5000.
+    local_addr.sin_port = htons(static_cast<uint16_t>(local_port));  //host->network short
     // ^ (use htons bc cpu stores in little-endian but I require big-endian so htons flips 16-bit port 
     // #'s bytes so kernel puts port 5000 on wire instead of port 34835)
-    inet_pton(AF_INET, "127.0.0.1", &local_addr.sin_addr);  //Convert ip string to bytes
+    local_addr.sin_addr.s_addr = INADDR_ANY;
+    //inet_pton(AF_INET, "127.0.0.1", &local_addr.sin_addr);  //Convert ip string to bytes
+
 
     if (bind(udp_fd, (struct sockaddr*)&local_addr, sizeof(local_addr)) < 0){
         perror("Failed to bind");
@@ -112,12 +142,18 @@ int main(){
         return 1;
     }
 
-    //Configures remote peer's UDP address 127.0.0.1, 5001
-    struct sockaddr_in remote_addr;
-    std::memset(&remote_addr, 0, sizeof(remote_addr));
+    //Configures remote peer's UDP address to inputted flag (default 127.0.0.1), inputted port (default 5001), then binds
+    struct sockaddr_in remote_addr{};
+    //std::memset(&remote_addr, 0, sizeof(remote_addr)); (Same reasoning as above)
     remote_addr.sin_family = AF_INET;
-    remote_addr.sin_port = htons(5001);
-    inet_pton(AF_INET, "127.0.0.1", &remote_addr.sin_addr);
+    remote_addr.sin_port = htons(static_cast<uint16_t>(remote_port));
+    if (inet_pton(AF_INET, remote_ip.c_str(), &remote_addr.sin_addr) <= 0){
+        std::cerr << "Invalid remote IP address: " << remote_ip << std::endl;
+        close(udp_fd);
+        close(tun_fd);
+        return 1;
+    }
+  
 
     std::cout << "Waiting for packets..." << std::endl;
 
@@ -125,52 +161,142 @@ int main(){
     //Buffer to hold incoming raw packets
     uint8_t buffer[buff_max];
 
-    //Main event loop - continuously polls TUN for packets routed to it by kernel
+    //Creating epoll instance to register both fd's later
+    int epoll_fd = epoll_create1(0);    //0 flags
+    if (epoll_fd < 0){
+        perror("Failed to create epoll instance");
+        close(udp_fd);
+        close(tun_fd);
+        return 1;
+    }
+
+    struct epoll_event ev{};    //zero initialization ensures no unitialized bits leak into flags or data
+    ev.events = EPOLLIN;    //EPOLLIN used to notify when fd has incoming data ready to be read
+                            //tun_fd - packets routed into tun. udp_fd - datagram received by network
+
+    //Register tun_fd for outbound packets
+    ev.data.fd = tun_fd;
+    //epoll control ops. add registers tun into epoll list. &ev passes memory addr of epoll_event variable to ctl call
+    //           (int epfd, int op, int fd, struct epoll_event *_nullable event)
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, tun_fd, &ev) < 0){
+        perror("Failed to register TUN file descriptor in epoll");
+        close(epoll_fd);
+        close(udp_fd);
+        close(tun_fd);
+        return 1;
+    }
+
+    //Register udp_fd for inbound datagrams from external client
+    ev.data.fd = udp_fd;
+    //same control ops as tun_fd registration
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, udp_fd, &ev) < 0){
+        perror("Failed to register UDP file descriptor in epoll");
+        close(epoll_fd);
+        close(udp_fd);
+        close(tun_fd);
+        return 1;
+    }
+
+    constexpr int MAX_EVENTS = 16;  //max ready fd's epoll can report in single call
+    struct epoll_event events[MAX_EVENTS];
+
+    //Main bidirectional event loop using epoll_wait:
+    //polls TUN for packets routed to it by kernel to be encapsulated and sent over UDP
+    //polls UDP for incoming packets to be routed and written to TUN
     while (true){
 
-        //read() blocks execution until packet is routed into tun0
-        //Kernel then copies arrived packets by raw IP bytes into buffer
-        ssize_t bytes_read = read(tun_fd, buffer, sizeof(buffer));
-
-        if (bytes_read < 0){
-            //OS-level read error or interrupt occurred
-            perror("read() failed");
+        //Sleep until a registered fd has EPOLLIN event or signal interrupt call
+        int nfds = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
+        if (nfds < 0){
+            if (errno == EINTR)
+                continue;   //Interrupted by a signal. retry epoll_wait
+            perror("Failed to create epoll event loop");
             break;
         }
 
-        //Shift top 4 bits down to lowest 4
-        //0x0F is a bitwise and mask that clears any leftover high bits
-        //leaving integer value 4 for IPv4 or 6 for IPv6
-        int ip_version = (buffer[0] >> 4) & 0x0F;
-        //Just checker for which IP version used and if IFF_NO_PI worked
+        //Iterate throguh ready fd's from EPOLLIN
+        for (int i = 0; i < nfds; i++){
+            //ID which of registered fd's triggered this event
+            int ready_fd = events[i].data.fd;
+            
+            if (ready_fd == tun_fd){
+                //Outbound (local->TUN->UDP->client)
+                //Packet is routed into tun0 and copies packets by raw IP B into buffer
+                ssize_t bytes_read = read(tun_fd, buffer, sizeof(buffer));  //buffer[0] starts at 4B ip header
 
-        if (ip_version == 4 && bytes_read >= 20){
-            uint8_t l4_protocol = buffer[9];    //B9 of IPv4 header is layer 4 protocol ID
-                //1 = ICMP (ping), 6 = TCP, 17 = UDP
-                std::cout << "L4 Protocol ID: " << (int)l4_protocol << std::endl;
+                if (bytes_read < 0){
+                    //OS-level read error or interrupt occurred
+
+                    //(skip bc no packet available rn)
+                    if (errno == EAGAIN || errno == EWOULDBLOCK)
+                        continue;
+
+                    perror("Failed to read into TUN");
+                    continue;
+                }
+
+                if (bytes_read == 0)
+                    continue;
+                
+                //Checker for which IP version used and if IFF_NO_PI worked
+                //Shifts top 4 bits down to lowest 4 using 0x0F (clears any leftover high bits)
+                int ip_version = (buffer[0] >> 4) & 0x0F;   //int val 4 for IPv4 or 6 for IPv6
+
+                if (ip_version == 4 && bytes_read >= 20){
+                    uint8_t l4_protocol = buffer[9];    //1 = ICMP (ping), 6 = TCP, 17 = UDP, 9 = l4 protocol ID
+                    std::cout << "Layer 4 Protocol ID: " << (int)l4_protocol << std::endl;
+                }
+
+                std::cout << "Captured packet: " << bytes_read << " bytes | IPv" << ip_version << std::endl;
+
+                //Encapsulates raw ip packet in UDP and sends to remote addr. 
+                //socket desc, data buffer ptr, data len, transm flags, dest addr struct, addr struct size
+                ssize_t bytes_sent = sendto(udp_fd, buffer, bytes_read, 0, 
+                                            reinterpret_cast<struct sockaddr*>(&remote_addr), sizeof(remote_addr));
+
+                if (bytes_sent < 0)
+                    perror("Failed to send packets to UDP");
+                else
+                    std::cout << " -> Encapsulated & sent " << bytes_sent << "B over UDP to "
+                    << inet_ntoa(remote_addr.sin_addr) << ":" << ntohs(remote_addr.sin_port) << std::endl;
+                        //ntoa (network to ascii)               ntohs (network to host short)
+            }
+            else if (ready_fd == udp_fd){
+                //Inbound (local<-TUN<-UDP<-client)
+                struct sockaddr_in peer_addr{}; //len and addr capture sender's ip and port for datagram
+                socklen_t peer_len = sizeof(peer_addr);
+
+                //Reads and returns one complete datagram payload into buffer (maintains datagram boundaries unlike tcp)
+                ssize_t bytes_received = recvfrom(udp_fd, buffer, sizeof(buffer), 0,
+                                            reinterpret_cast<struct sockaddr*>(&peer_addr), &peer_len);
+                
+                if (bytes_received < 0){
+                    if (errno == EAGAIN || errno == EWOULDBLOCK)
+                        continue;
+                    perror("Failed to receive UDP datagram");
+                    continue;
+                }
+                if (bytes_received == 0)
+                    continue;
+                
+                //Inject inner ip packet back into kernel via tun0
+                ssize_t written = write(tun_fd, buffer, bytes_received);
+                if (written < 0){
+                    //perror("Failed to send packets to kernel via tun");
+                    if (errno != EIO)
+                        perror("Failed to send packets to kernel via tun");
+                }
+                    else
+                    std::cout << " <- Received " << bytes_received << "B over UDP from "
+                            << inet_ntoa(peer_addr.sin_addr) << ":" << ntohs(peer_addr.sin_port)
+                            << " & injected into TUN" << std::endl;
+            }
         }
-
-        std::cout << "Captured packet: " << bytes_read << " bytes | Ipv" << ip_version << std::endl;
-
-        //Encapsulates in UDP and sends
-        //Passing in buffer (raw ip packet) directs kernel to:
-        //Take these bytes as payload, wrap in UDP header (5000->5001) & 
-        //outer IPv4 header (127.0.0.1->127.0.0.1) and send datagram
-                //socket descriptor, data buffer ptr, data length, transmission flags, dest addr struct, addr struct size
-        ssize_t bytes_sent = sendto(udp_fd, buffer, bytes_read, 0, 
-                                    (struct sockaddr*)&remote_addr, sizeof(remote_addr));
-
-        if (bytes_sent < 0)
-            perror("Failed to send packets");
-        else
-            std::cout << "  -> Encapsulated & sent " << bytes_sent << "B over UDP to " 
-            << inet_ntoa(remote_addr.sin_addr) << ":" << ntohs(remote_addr.sin_port) << std::endl;
-            //ntoa (network to ascii) ntohs (network to host short)
     }
 
+    close(epoll_fd); //Close epoll event loop
     close(tun_fd);  //Close fd which causes tun to be torn down and remove any routing
-    close (udp_fd);  //Close UDP fd
+    close (udp_fd);  //Close ability for UDP encapsulation and sending
 
     return 0;
-
 }
