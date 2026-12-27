@@ -22,7 +22,7 @@ Current version is a local prototype, simulating a peer client with `ip netns` a
 g++ -Wall -O2 main.cpp -o main -lsodium
 ```
 
-##Testing (Locally)
+## Testing (Locally)
 This is the setup for the use of two instances
 
 ```bash
