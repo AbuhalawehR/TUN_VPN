@@ -17,6 +17,9 @@ Current version is a local prototype, simulating a peer client with `ip netns` a
 - libsodium
 - Optional: iproute2, tcpdump, iputils-ping, netcat
 
+## Note: Inline code comments
+Frequent comments within the .cpp file are remnants of reminders for my own comprehension and now for future viewers.
+
 ## Build
 ```bash
 g++ -Wall -O2 main.cpp -o main -lsodium
