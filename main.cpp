@@ -13,7 +13,7 @@
 #include <netinet/in.h> //struct sockaddr_in, htons()
 #include <arpa/inet.h>  //inet_pton() (converts ip to binary ip)
 #include <sys/epoll.h>  //epoll (epoll_create1(), epoll_ctl(), epoll_wait(), epoll_event struct, etc)
-
+#include <sodium.h> //libsodium AEAD encryption
 
 //Allocates or binds to TUN VN device
 int tun_alloc(char *dev){    //*dev = interface name (e.g. tun0)
@@ -71,9 +71,23 @@ int tun_alloc(char *dev){    //*dev = interface name (e.g. tun0)
 }
 
 //Standard MTU size + 64B (16B AEAD auth tag, 16B VPN header w/ IV)
-static constexpr int buff_max = 1600;
+static constexpr size_t buff_max = 1600;
+//AEAD constants
+static constexpr size_t NONCE_LEN = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;   //24B nonce
+static constexpr size_t TAG_LEN = crypto_aead_xchacha20poly1305_ietf_ABYTES;    //16B auth tag
 
 int main(int argc, char* argv[]){
+    if (sodium_init() < 0){
+        std::cerr << "Failed to initialize libsodium" << std::endl;
+        return 1;
+    }
+
+    //Temp 32B pre-shared key (both peers use same).
+    //(In future, will be loaded from chmod 600 keyfile instead of hardcoding)
+    const unsigned char key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES] = {
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x10, 
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x20};
+    
     std::string tun_arg = "tun%d";
     std::string remote_ip = "127.0.0.1";    //Default ip
     int local_port = 5000, remote_port = 5001;  //Default ports if no flags
@@ -90,7 +104,7 @@ int main(int argc, char* argv[]){
             remote_ip = argv[++i];
         else{
             std::cerr << "Usage: " << argv[0]
-                    << " [--tun <name] [--local-port <port>] [--remote-port <port>] [--remote-ip <ip>]\n";
+                    << " [--tun <name] [--local-port <port>] [--remote-port <port>] [--remote-ip <ip>]" << std::endl;
             return 1; 
         }
     }
@@ -117,7 +131,6 @@ int main(int argc, char* argv[]){
     //sock_nonblock does same thing as as O_nonblock, setting non_blocking flag on udp socket at
     // creation time (saving separate fcntl() call)
     int udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);    //UDP File Descriptor used to send packets intercepted from kernel
-
     if (udp_fd < 0){
         perror("Failed to create UDP socket");
         close(tun_fd);
@@ -155,11 +168,8 @@ int main(int argc, char* argv[]){
     }
   
 
-    std::cout << "Waiting for packets..." << std::endl;
-
-
     //Buffer to hold incoming raw packets
-    uint8_t buffer[buff_max];
+    //uint8_t buffer[buff_max]; useless after implementing encryption
 
     //Creating epoll instance to register both fd's later
     int epoll_fd = epoll_create1(0);    //0 flags
@@ -197,8 +207,15 @@ int main(int argc, char* argv[]){
         return 1;
     }
 
+    //Separates plaintext (TUN) & ciphertext (UDP) buffers
+    uint8_t tun_buff[buff_max];
+    uint8_t udp_buff[NONCE_LEN + TAG_LEN + buff_max];
+
     constexpr int MAX_EVENTS = 16;  //max ready fd's epoll can report in single call
     struct epoll_event events[MAX_EVENTS];
+
+    std::cout << "Waiting for packets..." << std::endl;
+
 
     //Main bidirectional event loop using epoll_wait:
     //polls TUN for packets routed to it by kernel to be encapsulated and sent over UDP
@@ -222,42 +239,49 @@ int main(int argc, char* argv[]){
             if (ready_fd == tun_fd){
                 //Outbound (local->TUN->UDP->client)
                 //Packet is routed into tun0 and copies packets by raw IP B into buffer
-                ssize_t bytes_read = read(tun_fd, buffer, sizeof(buffer));  //buffer[0] starts at 4B ip header
+                ssize_t bytes_read = read(tun_fd, tun_buff, sizeof(tun_buff));  //tun_buff[0] starts at 4B ip header
 
                 if (bytes_read < 0){
                     //OS-level read error or interrupt occurred
-
                     //(skip bc no packet available rn)
                     if (errno == EAGAIN || errno == EWOULDBLOCK)
                         continue;
-
                     perror("Failed to read into TUN");
                     continue;
                 }
 
                 if (bytes_read == 0)
                     continue;
-                
+ 
                 //Checker for which IP version used and if IFF_NO_PI worked
                 //Shifts top 4 bits down to lowest 4 using 0x0F (clears any leftover high bits)
-                int ip_version = (buffer[0] >> 4) & 0x0F;   //int val 4 for IPv4 or 6 for IPv6
-
+                int ip_version = (tun_buff[0] >> 4) & 0x0F;   //int val 4 for IPv4 or 6 for IPv6
                 if (ip_version == 4 && bytes_read >= 20){
-                    uint8_t l4_protocol = buffer[9];    //1 = ICMP (ping), 6 = TCP, 17 = UDP, 9 = l4 protocol ID
+                    uint8_t l4_protocol = tun_buff[9];    //1 = ICMP (ping), 6 = TCP, 17 = UDP, 9 = l4 protocol ID
                     std::cout << "Layer 4 Protocol ID: " << (int)l4_protocol << std::endl;
                 }
 
                 std::cout << "Captured packet: " << bytes_read << " bytes | IPv" << ip_version << std::endl;
 
-                //Encapsulates raw ip packet in UDP and sends to remote addr. 
-                //socket desc, data buffer ptr, data len, transm flags, dest addr struct, addr struct size
-                ssize_t bytes_sent = sendto(udp_fd, buffer, bytes_read, 0, 
-                                            reinterpret_cast<struct sockaddr*>(&remote_addr), sizeof(remote_addr));
+                //Generates new 24B random nonce at start of UDP_buf
+                randombytes_buf(udp_buff, NONCE_LEN);
 
+                unsigned long long ciphertext_len = 0;
+                crypto_aead_xchacha20poly1305_ietf_encrypt(
+                    udp_buff + NONCE_LEN, &ciphertext_len, tun_buff, 
+                    static_cast<unsigned long long>(bytes_read), nullptr, 0, 
+                    nullptr, udp_buff, key
+                );  //udp_buff is the nonce
+
+                //Encapsulates raw ip packet in UDP and sends to remote addr. 
+                //W/ encryption, sends 24B nonce + ciphertext + 16B tag over UDP
+                //socket desc, data buffer ptr, data len, transm flags, dest addr struct, addr struct size
+                ssize_t bytes_sent = sendto(udp_fd, udp_buff, NONCE_LEN + ciphertext_len, 0, 
+                                            reinterpret_cast<struct sockaddr*>(&remote_addr), sizeof(remote_addr));
                 if (bytes_sent < 0)
                     perror("Failed to send packets to UDP");
                 else
-                    std::cout << " -> Encapsulated & sent " << bytes_sent << "B over UDP to "
+                    std::cout << " -> Encapsulated, encrypted, & sent " << bytes_sent << "B over UDP to "
                     << inet_ntoa(remote_addr.sin_addr) << ":" << ntohs(remote_addr.sin_port) << std::endl;
                         //ntoa (network to ascii)               ntohs (network to host short)
             }
@@ -267,7 +291,7 @@ int main(int argc, char* argv[]){
                 socklen_t peer_len = sizeof(peer_addr);
 
                 //Reads and returns one complete datagram payload into buffer (maintains datagram boundaries unlike tcp)
-                ssize_t bytes_received = recvfrom(udp_fd, buffer, sizeof(buffer), 0,
+                ssize_t bytes_received = recvfrom(udp_fd, udp_buff, sizeof(udp_buff), 0,
                                             reinterpret_cast<struct sockaddr*>(&peer_addr), &peer_len);
                 
                 if (bytes_received < 0){
@@ -276,11 +300,22 @@ int main(int argc, char* argv[]){
                     perror("Failed to receive UDP datagram");
                     continue;
                 }
-                if (bytes_received == 0)
+                //Drops packets too small to contain nonce + auth tag
+                if (bytes_received < static_cast<ssize_t>(NONCE_LEN + TAG_LEN))
                     continue;
+
+                //Decrypts udp_buff into tun_buff
+                unsigned long long plain_len = 0;
+                if (crypto_aead_xchacha20poly1305_ietf_decrypt(
+                    tun_buff, &plain_len, nullptr, udp_buff + NONCE_LEN,
+                    static_cast<unsigned long long>(bytes_received - NONCE_LEN),
+                    nullptr, 0, udp_buff, key) != 0){
+                        std::cerr << "Dropped invalid UDP packet" << std::endl;
+                        continue;
+                    }
                 
                 //Inject inner ip packet back into kernel via tun0
-                ssize_t written = write(tun_fd, buffer, bytes_received);
+                ssize_t written = write(tun_fd, tun_buff, plain_len);
                 if (written < 0){
                     //perror("Failed to send packets to kernel via tun");
                     if (errno != EIO)
@@ -289,7 +324,7 @@ int main(int argc, char* argv[]){
                     else
                     std::cout << " <- Received " << bytes_received << "B over UDP from "
                             << inet_ntoa(peer_addr.sin_addr) << ":" << ntohs(peer_addr.sin_port)
-                            << " & injected into TUN" << std::endl;
+                            << " & decrypted " << plain_len << "B into TUN" << std::endl;
             }
         }
     }
